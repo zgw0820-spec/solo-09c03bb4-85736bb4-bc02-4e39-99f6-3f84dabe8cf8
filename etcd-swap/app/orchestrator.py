@@ -51,6 +51,8 @@ PHASE_TITLES = {
 }
 
 DEMO_KEY = "/swap/demo/key"
+# 摘机检查专用探针键：与演示键隔离，探针绝不覆盖网页写入的演示值
+PROBE_KEY = "/swap/lincheck/probe"
 
 
 @dataclass
@@ -80,6 +82,9 @@ class State:
     catchup_since: float = 0.0
     # 线性一致读验证结果
     linearizable_results: list[dict[str, Any]] = field(default_factory=list)
+    # 摘机检查轮次与本轮探针值（探针写专用键 PROBE_KEY，不碰演示键）
+    lincheck_round: int = 0
+    lincheck_probe: str = ""
     # 演示写入计数 / 最新值
     demo_writes: int = 0
     demo_last_value: str = ""
@@ -143,6 +148,8 @@ class Orchestrator:
         st.old_member_id = raw.get("old_member_id", "")
         st.catchup_since = raw.get("catchup_since", 0.0)
         st.linearizable_results = raw.get("linearizable_results", [])
+        st.lincheck_round = raw.get("lincheck_round", 0)
+        st.lincheck_probe = raw.get("lincheck_probe", "")
         st.demo_writes = raw.get("demo_writes", 0)
         st.demo_last_value = raw.get("demo_last_value", "")
         st.started_at = raw.get("started_at", 0.0)
@@ -589,40 +596,64 @@ class Orchestrator:
         survivors.append(self.standby_endpoint)
         survivors = list(dict.fromkeys(survivors))
 
-        # 先写一个带时间戳的探针，再对每个节点做默认（线性一致）Range
-        probe_value = f"lincheck-{int(time.time()*1000)}"
-        try:
-            await self._client().put(DEMO_KEY, probe_value)
-        except EtcdError as exc:
-            step.mark("failed", f"探针写入失败: {exc}")
+        # 每轮检查写一个新探针：
+        #   - 探针写专用键 PROBE_KEY，与网页演示键 DEMO_KEY 隔离，
+        #     检查期间网页照常写读演示键，探针不会覆盖演示值；
+        #   - 探针值带持久化轮次 + 毫秒时间戳，全局唯一，读到上一轮的
+        #     旧探针值不会误判通过。
+        self.state.lincheck_round += 1
+        round_no = self.state.lincheck_round
+        probe_value = f"lincheck-r{round_no}-{int(time.time() * 1000)}"
+        self.state.lincheck_probe = probe_value
+
+        # 探针写入（put 本身经 Raft 共识）：任一可达端点成功即可
+        write_err: Any = "无可用端点"
+        wrote = False
+        for ep in self.endpoints:
+            try:
+                await EtcdClient(ep, timeout=6.0).put(PROBE_KEY, probe_value)
+                wrote = True
+                break
+            except Exception as exc:  # noqa: BLE001
+                write_err = exc
+        if not wrote:
+            step.mark("failed", f"探针写入失败: {write_err}；保留旧成员，下轮重试")
             self._save()
             return
 
+        # 对留下的三台分别做默认（线性一致）Range。判定只看每台是否读回
+        # 本轮探针值：线性一致读经 Raft 共识，读回本轮探针即证明该节点状态机
+        # 已应用过本轮探针写入。不要求三台响应头里的全库 revision 相同——
+        # 检查期间其他键（如演示键）的写入会推进全库 revision，与探针键无关。
         results: list[dict[str, Any]] = []
-        all_ok = True
-        revisions: list[int] = []
+        failures: list[str] = []
         for ep in survivors:
             item: dict[str, Any] = {"endpoint": ep}
             try:
                 rev, val = await EtcdClient(ep, timeout=8.0).get_one(
-                    DEMO_KEY, serializable=False
+                    PROBE_KEY, serializable=False
                 )
                 item.update(revision=rev, value=val, ok=(val == probe_value))
-                revisions.append(rev)
                 if val != probe_value:
-                    all_ok = False
-                    item["error"] = "读到旧值，未通过线性一致读"
+                    item["error"] = f"探针不符：读到 {val!r}，期望本轮探针 {probe_value!r}"
+                    failures.append(f"{ep} 探针不符（读到 {val!r}）")
             except Exception as exc:  # noqa: BLE001
-                item.update(ok=False, error=str(exc))
-                all_ok = False
+                item.update(ok=False, error=f"读取失败: {exc}")
+                failures.append(f"{ep} 读取失败（{exc}）")
             results.append(item)
 
         self.state.linearizable_results = results
-        if all_ok and len(set(revisions)) == 1:
-            step.mark("done", f"三台节点线性一致读全部通过，revision={revisions[0]}")
+        if not failures:
+            step.mark(
+                "done",
+                f"第 {round_no} 轮：三台节点各自线性一致读回本轮探针 {probe_value}",
+            )
             self._advance(REMOVE_OLD)
         else:
-            step.mark("failed", "线性一致读未全部通过，下轮重试（不会摘除旧成员）")
+            step.mark(
+                "failed",
+                f"第 {round_no} 轮未通过：" + "；".join(failures) + "；保留旧成员，下轮重新核验三台",
+            )
             self._save()
 
     # ---------- 阶段 5：摘除旧成员 ----------
@@ -752,6 +783,10 @@ class Orchestrator:
             "demo_writes": self.state.demo_writes,
             "demo_last_value": self.state.demo_last_value,
             "linearizable_results": self.state.linearizable_results,
+            "lincheck_round": self.state.lincheck_round,
+            "lincheck_probe": self.state.lincheck_probe,
+            "probe_key": PROBE_KEY,
+            "demo_key": DEMO_KEY,
             "last_error": self.state.last_error,
             "endpoints": self.endpoints,
         }

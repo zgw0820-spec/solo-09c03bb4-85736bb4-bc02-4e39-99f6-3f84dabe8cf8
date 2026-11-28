@@ -15,7 +15,7 @@ IDLE
     ├─ 2. WAIT_CATCHUP       备用机以 learner(非投票) 加入，观察 raft 索引追平 leader
     ├─ 3. PROMOTE            追平后 member promote 为投票成员
     ├─ 4. LINEARIZABLE_CHECK 在留下的三台节点分别做线性一致读（默认 Range，经 Raft 共识）
-    ├─ 5. REMOVE_OLD         三台全部读回同一探针值/同一 revision 后，才摘除旧慢盘成员
+    ├─ 5. REMOVE_OLD         三台各自读回本轮探针值后，才摘除旧慢盘成员
     └─ DONE
 ```
 
@@ -23,6 +23,9 @@ IDLE
 
 - **learner 不参与投票**，追赶期间集群法定人数仍由原三台保证，业务可持续读写。
 - **线性一致读不过不摘旧节点**：阶段 4 失败只会重试，流程不会进入摘除。
+- **探针与演示键隔离**：检查探针写专用键 `/swap/lincheck/probe`（值带轮次唯一），
+  不碰网页演示键 `/swap/demo/key`；判定只看每台留下节点是否线性一致读回本轮
+  探针值，其他键写入引起的全库 revision 变化不影响判定。
 - **断点续做**：每一步回执原子落盘（`/data/swap-state.json`，tmp+rename）。
   每轮先探测集群**实际成员状态**再决定动作：
   - 变更已生效（成员已存在 / 已是 voter / 旧成员已不在）→ 记为完成并跳过；
@@ -43,6 +46,8 @@ app/
 tests/
   local_cluster.sh          无 Docker 时用真实 etcd 二进制拉起同构三节点
   standby_runner.sh         本地测试用的备用机启停循环（等价 Compose entrypoint）
+  relay.py                  可开关 TCP 转发器（场景 F 模拟单节点读失败）
+  run_regression.sh         一键回归：场景 E+A（轮次 1）、场景 F（轮次 2）
   selftest.py               端到端自测驱动
 ```
 
@@ -77,6 +82,12 @@ STANDBY_PEER_URL=http://127.0.0.1:23804 \
 TARGET_ENDPOINT=127.0.0.1:23793 \
   python3 -m uvicorn main:app --host 127.0.0.1 --port 8080   # 在 app/ 下
 python3 tests/selftest.py A                 # 完整流程
+```
+
+也可以一条命令跑完整回归（两轮全新集群：场景 E+A、场景 F）：
+
+```bash
+bash tests/run_regression.sh        # 或单独跑某一轮：run_regression.sh A|F
 ```
 
 ## 环境变量（web 服务）

@@ -17,15 +17,23 @@ fi
 [ -n "${ETCD_BIN:-}" ] && [ -x "$ETCD_BIN" ] || { echo "etcd binary not found, set ETCD_BIN"; exit 1; }
 echo "using $ETCD_BIN"
 
-mkdir -p "$RUN/control"
-rm -rf "$RUN"/etcd1 "$RUN"/etcd2 "$RUN"/etcd3 "$RUN"/standby "$RUN"/data
-for n in etcd1 etcd2 etcd3 standby; do mkdir -p "$RUN/$n" "$RUN/logs"; done
+mkdir -p "$RUN"
 
-# 清掉上次实测残留的 etcd 进程
-for p in "$RUN"/etcd1/etcd "$RUN"/etcd2/etcd "$RUN"/etcd3/etcd "$RUN"/standby/etcd; do
+# 先清掉上次实测残留的 etcd 进程（--data-dir 即各节点目录），并等其真正退出：
+# 优雅停机可能耗时数秒（要做快照），旧进程没死透就删目录/起新进程会导致
+# 新节点报 "member has already been bootstrapped"。
+for p in "$RUN"/etcd1 "$RUN"/etcd2 "$RUN"/etcd3 "$RUN"/standby; do
   pkill -f -- "--data-dir $p" 2>/dev/null || true
 done
-sleep 1
+for i in $(seq 1 20); do
+  pgrep -f -- "--data-dir $RUN/" >/dev/null 2>&1 || break
+  sleep 1
+done
+pkill -9 -f -- "--data-dir $RUN/" 2>/dev/null || true
+
+rm -rf "$RUN"/etcd1 "$RUN"/etcd2 "$RUN"/etcd3 "$RUN"/standby "$RUN"/data "$RUN"/control
+for n in etcd1 etcd2 etcd3 standby; do mkdir -p "$RUN/$n" "$RUN/logs"; done
+mkdir -p "$RUN/control"
 
 start_initial() {
   local name=$1
@@ -48,13 +56,16 @@ start_initial etcd2 23792 23802
 start_initial etcd3 23793 23803
 
 echo "waiting for cluster healthy..."
+healthy=0
 for i in $(seq 1 30); do
-  if curl -sS http://127.0.0.1:23791/health | grep -q true 2>/dev/null; then break; fi
+  if curl -sS http://127.0.0.1:23791/health 2>/dev/null | grep -q true; then healthy=1; break; fi
   sleep 1
 done
+[ "$healthy" = "1" ] || { echo "cluster failed to become healthy in 30s"; exit 1; }
 curl -sS http://127.0.0.1:23791/health; echo
 
 cat > "$RUN/env.sh" <<EOF
+export ETCD_BIN="$ETCD_BIN"
 export ETCD_ENDPOINTS="127.0.0.1:23791,127.0.0.1:23792,127.0.0.1:23793"
 export STANDBY_NAME="etcd-standby"
 export TARGET_NODE="etcd3"

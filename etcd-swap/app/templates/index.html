@@ -126,12 +126,18 @@
 
   <div class="card">
     <h2>线性一致读验证结果（晋升后、摘除前，逐节点执行）</h2>
+    <div class="muted" style="margin-bottom:8px">
+      检查轮次：<b id="lc-round">0</b>，本轮探针：<span class="kv" id="lc-probe">—</span>
+      （写在专用键 <span class="kv" id="lc-probe-key">/swap/lincheck/probe</span>，不碰演示键）
+    </div>
     <table>
-      <thead><tr><th>节点</th><th>Revision</th><th>值</th><th>结论</th></tr></thead>
+      <thead><tr><th>节点</th><th>Revision</th><th>读回值</th><th>结论</th></tr></thead>
       <tbody id="lincheck"></tbody>
     </table>
     <p class="muted">默认 Range 不带 serializable，即经 Raft 共识的线性一致读；
-      三台留下节点必须读到同一探针值、同一 revision 才允许摘除旧成员。</p>
+      三台留下节点各自读回本轮探针值才允许摘除旧成员。
+      检查期间演示键等其他键的写入会推进全库 revision，不影响本判定；
+      某台读失败或探针不符时保留旧成员，下表标明节点与原因，下一轮用新探针重新核验三台。</p>
   </div>
 </main>
 
@@ -199,6 +205,9 @@ function render() {
   document.getElementById('demo-last').textContent = state.demo_last_value || '—';
 
   // 线性一致读
+  document.getElementById('lc-round').textContent = state.lincheck_round || 0;
+  document.getElementById('lc-probe').textContent = state.lincheck_probe || '—';
+  if (state.probe_key) document.getElementById('lc-probe-key').textContent = state.probe_key;
   const lc = state.linearizable_results || [];
   document.getElementById('lincheck').innerHTML = lc.length ? lc.map(r => `
     <tr><td class="kv">${r.endpoint}</td><td class="kv">${r.revision ?? '—'}</td>

@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>etcd 换机面板</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --line:#334155; --txt:#e2e8f0;
+          --muted:#94a3b8; --ok:#22c55e; --warn:#f59e0b; --err:#ef4444;
+          --info:#38bdf8; --learner:#a78bfa; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: ui-sans-serif, system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
+         background:var(--bg); color:var(--txt); }
+  header { padding:18px 28px; border-bottom:1px solid var(--line); display:flex;
+           align-items:baseline; gap:16px; flex-wrap:wrap; }
+  header h1 { font-size:20px; margin:0; }
+  .badge { padding:3px 10px; border-radius:999px; font-size:13px; font-weight:600; }
+  .badge.idle { background:#475569; }
+  .badge.running { background:var(--info); color:#082f49; }
+  .badge.paused { background:var(--warn); color:#451a03; }
+  .badge.done { background:var(--ok); color:#052e16; }
+  main { padding:24px 28px; display:grid; gap:20px; max-width:1280px; }
+  .grid2 { display:grid; grid-template-columns: 1fr 1fr; gap:20px; }
+  @media (max-width: 980px) { .grid2 { grid-template-columns:1fr; } }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:18px; }
+  .card h2 { margin:0 0 12px; font-size:15px; color:var(--muted); font-weight:600;
+             text-transform:uppercase; letter-spacing:.05em; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); }
+  th { color:var(--muted); font-weight:600; }
+  .pill { padding:2px 8px; border-radius:999px; font-size:12px; }
+  .pill.voter { background:#164e63; color:#67e8f9; }
+  .pill.learner { background:#4c1d95; color:#ddd6fe; }
+  .pill.off { background:#7f1d1d; color:#fecaca; }
+  ol.steps { list-style:none; margin:0; padding:0; }
+  ol.steps li { padding:10px 12px; border:1px solid var(--line); border-radius:10px;
+                margin-bottom:8px; display:flex; gap:10px; align-items:flex-start; }
+  .dot { width:12px; height:12px; border-radius:50%; margin-top:4px; flex:0 0 auto;
+         background:#475569; }
+  .dot.done { background:var(--ok); }
+  .dot.pending { background:var(--info); animation:pulse 1.2s infinite; }
+  .dot.failed { background:var(--err); }
+  .dot.skipped { background:var(--muted); }
+  @keyframes pulse { 50% { opacity:.35; } }
+  .step-title { font-weight:600; font-size:14px; }
+  .step-detail { color:var(--muted); font-size:12px; margin-top:2px;
+                word-break:break-all; font-family:ui-monospace,monospace; }
+  button { background:var(--info); color:#082f49; border:0; border-radius:8px;
+           padding:9px 18px; font-weight:700; cursor:pointer; font-size:14px; }
+  button.secondary { background:#475569; color:var(--txt); }
+  button.danger { background:var(--err); color:#fff; }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  .pause-box { background:#451a03; border:1px solid var(--warn); color:#fde68a;
+               border-radius:10px; padding:14px; font-size:14px; }
+  .muted { color:var(--muted); font-size:12px; }
+  .kv { font-family:ui-monospace,monospace; font-size:12px; }
+  .ok-text { color:var(--ok); } .err-text { color:var(--err); }
+  .target-tag { background:#7f1d1d; color:#fecaca; padding:2px 8px; border-radius:6px;
+                font-size:12px; margin-left:6px; }
+  pre { background:#0b1220; border:1px solid var(--line); border-radius:8px; padding:10px;
+        font-size:12px; overflow:auto; max-height:240px; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+  input, select { background:#0b1220; border:1px solid var(--line); color:var(--txt);
+                  border-radius:8px; padding:8px 10px; font-size:13px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>etcd 不停写换机面板</h1>
+  <span>预设摘除节点：<b id="target-node">—</b></span>
+  <span class="badge idle" id="phase-badge">—</span>
+  <span class="muted" id="updated-at"></span>
+</header>
+
+<main>
+  <div class="card" id="pause-card" style="display:none">
+    <h2>⚠ 已暂停 — 待人工确认</h2>
+    <div class="pause-box" id="pause-reason"></div>
+    <p class="muted">系统无法仅凭本地回执判断变更是否已生效。请在集群侧核对成员列表与数据后，
+      点击“确认恢复”，系统将按集群实际成员状态重新对账续做。</p>
+    <div class="row">
+      <button class="danger" onclick="resume()">确认恢复（按实际成员状态续做）</button>
+    </div>
+  </div>
+
+  <div class="grid2">
+    <div class="card">
+      <h2>换机流程（断点续做）</h2>
+      <ol class="steps" id="steps"></ol>
+      <div class="row" style="margin-top:12px">
+        <button id="btn-start" onclick="startSwap()">发起换机</button>
+        <button class="secondary" onclick="resetState()">清空本地回执并重新对账</button>
+      </div>
+      <p class="muted" style="margin-top:8px">
+        阶段：learner 加入 → 日志追赶 → 晋升投票 → 三节点线性一致读 → 摘除旧成员。
+        线性一致读不通过时绝不会摘除旧成员。
+      </p>
+    </div>
+
+    <div class="card">
+      <h2>集群成员（实时）</h2>
+      <div id="member-error" class="err-text" style="font-size:12px;margin-bottom:8px"></div>
+      <table>
+        <thead><tr><th>名称</th><th>角色</th><th>Raft Index</th><th>DB</th><th>状态</th></tr></thead>
+        <tbody id="members"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>演示键读写（learner 追赶期间可持续写入）</h2>
+    <div class="row">
+      <button onclick="demoPut()">写入演示键</button>
+      <span class="muted">累计写入：<b id="demo-writes">0</b> 次，最新值：
+        <span class="kv" id="demo-last">—</span></span>
+    </div>
+    <div class="row" style="margin-top:12px">
+      <label class="muted">从节点读回：
+        <select id="get-endpoint"></select>
+      </label>
+      <label class="muted"><input type="checkbox" id="serializable"> serializable（本地读，非默认）</label>
+      <button class="secondary" onclick="demoGet()">读回 <span class="kv">/swap/demo/key</span></button>
+    </div>
+    <pre id="get-result" class="muted">尚未读取</pre>
+  </div>
+
+  <div class="card">
+    <h2>线性一致读验证结果（晋升后、摘除前，逐节点执行）</h2>
+    <table>
+      <thead><tr><th>节点</th><th>Revision</th><th>值</th><th>结论</th></tr></thead>
+      <tbody id="lincheck"></tbody>
+    </table>
+    <p class="muted">默认 Range 不带 serializable，即经 Raft 共识的线性一致读；
+      三台留下节点必须读到同一探针值、同一 revision 才允许摘除旧成员。</p>
+  </div>
+</main>
+
+<script>
+let state = null;
+const fmtBytes = n => n == null ? '—' : (n > 1e6 ? (n/1e6).toFixed(1)+'MB' : n+'B');
+
+async function refresh() {
+  try {
+    const r = await fetch('/api/state');
+    state = await r.json();
+    render();
+  } catch (e) {
+    document.getElementById('member-error').textContent = '状态接口异常: ' + e;
+  }
+}
+
+function render() {
+  document.getElementById('target-node').textContent = state.target_node;
+  const badge = document.getElementById('phase-badge');
+  badge.textContent = state.phase_title;
+  badge.className = 'badge ' + (
+    state.phase === 'PAUSED' ? 'paused' :
+    state.phase === 'DONE' ? 'done' :
+    state.phase === 'IDLE' ? 'idle' : 'running');
+  document.getElementById('updated-at').textContent = '更新于 ' + new Date().toLocaleTimeString();
+
+  // 暂停卡片
+  document.getElementById('pause-card').style.display = state.phase === 'PAUSED' ? '' : 'none';
+  document.getElementById('pause-reason').textContent = state.paused_reason || '';
+
+  // 步骤
+  document.getElementById('steps').innerHTML = state.steps.map(s => `
+    <li><span class="dot ${s.status}"></span>
+      <div><div class="step-title">${s.title}</div>
+      <div class="step-detail">${s.status === 'pending' ? '等待中' : s.status}${s.detail ? ' — ' + s.detail : ''}</div></div>
+    </li>`).join('');
+  document.getElementById('btn-start').disabled =
+      !['IDLE','DONE'].includes(state.phase);
+
+  // 成员
+  document.getElementById('member-error').textContent = state.member_error || '';
+  document.getElementById('members').innerHTML = state.members.map(m => {
+    const role = m.is_learner
+      ? '<span class="pill learner">learner</span>'
+      : (m.reachable ? '<span class="pill voter">voter</span>'
+                     : '<span class="pill off">不可达</span>');
+    const tag = m.name === state.target_node ? '<span class="target-tag">待摘除</span>' : '';
+    return `<tr><td>${m.name}${tag}<div class="muted kv">${m.id}</div></td>
+      <td>${role}</td><td class="kv">${m.raft_index ?? '—'}</td>
+      <td class="kv">${fmtBytes(m.db_size)}</td>
+      <td>${m.reachable ? '<span class="ok-text">在线</span>' : '<span class="err-text">离线</span>'}</td></tr>`;
+  }).join('');
+
+  // 读回端点下拉
+  const sel = document.getElementById('get-endpoint');
+  const opts = state.endpoints.concat([state.standby_name + ':2379']);
+  if (sel.options.length !== opts.length ||
+      [...sel.options].some((o,i) => o.value !== opts[i])) {
+    sel.innerHTML = opts.map(o => `<option value="${o}">${o}</option>`).join('');
+  }
+
+  // 演示
+  document.getElementById('demo-writes').textContent = state.demo_writes;
+  document.getElementById('demo-last').textContent = state.demo_last_value || '—';
+
+  // 线性一致读
+  const lc = state.linearizable_results || [];
+  document.getElementById('lincheck').innerHTML = lc.length ? lc.map(r => `
+    <tr><td class="kv">${r.endpoint}</td><td class="kv">${r.revision ?? '—'}</td>
+    <td class="kv">${r.value ?? '—'}</td>
+    <td>${r.ok ? '<span class="ok-text">通过</span>' : '<span class="err-text">'+(r.error||'失败')+'</span>'}</td></tr>`)
+    : '<tr><td colspan="4" class="muted">尚未执行</td></tr>';
+}
+
+async function post(url, body) {
+  const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'},
+                               body: JSON.stringify(body || {})});
+  const data = await r.json();
+  if (!data.ok) alert(data.error || '操作失败');
+  refresh();
+}
+const startSwap = () => post('/api/start', {confirm:true});
+const resume = () => post('/api/resume', {});
+const resetState = () => {
+  if (confirm('仅清空本地回执，不改集群成员；系统将按实际成员状态重新对账。继续？'))
+    post('/api/reset', {});
+};
+async function demoPut() { await post('/api/demo/put', {}); }
+async function demoGet() {
+  const ep = document.getElementById('get-endpoint').value;
+  const ser = document.getElementById('serializable').checked;
+  const r = await fetch(`/api/demo/get?endpoint=${encodeURIComponent(ep)}&serializable=${ser}`);
+  document.getElementById('get-result').textContent = JSON.stringify(await r.json(), null, 2);
+}
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>

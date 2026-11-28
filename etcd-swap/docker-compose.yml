@@ -1,0 +1,101 @@
+# 不停写更换 etcd 慢盘节点 —— 真实三节点集群 + 一台备用机
+#
+# etcd1/etcd2/etcd3 是初始三节点投票集群；etcd-standby 是备用机，
+# 启动后先空转待命，收到 web 换机指令后以 learner(非投票成员) 身份加入。
+#
+# 状态/控制文件放在共享卷 etcd-control 中：
+#   /control/start-<name>   存在则启动该节点的 etcd 进程
+#   /control/stop-<name>    存在则停止该节点的 etcd 进程（模拟旧机下线摘盘）
+# 这样 web 容器无需挂载 docker socket 即可控制备用机与旧节点。
+
+x-etcd-common: &etcd-common
+  image: quay.io/coreos/etcd:v3.5.15
+  entrypoint: ["/entrypoint/run.sh"]
+  networks: [etcd_net]
+  volumes:
+    - etcd-control:/control
+    - ./etcd-entrypoint:/entrypoint:ro
+
+services:
+  etcd1:
+    <<: *etcd-common
+    container_name: etcd1
+    environment:
+      NODE_NAME: etcd1
+      NODE_ID: 1
+    ports: ["23791:2379"]
+    volumes:
+      - etcd-control:/control
+      - ./etcd-entrypoint:/entrypoint:ro
+      - etcd1-data:/etcd-data
+
+  etcd2:
+    <<: *etcd-common
+    container_name: etcd2
+    environment:
+      NODE_NAME: etcd2
+      NODE_ID: 2
+    ports: ["23792:2379"]
+    volumes:
+      - etcd-control:/control
+      - ./etcd-entrypoint:/entrypoint:ro
+      - etcd2-data:/etcd-data
+
+  etcd3:
+    <<: *etcd-common
+    container_name: etcd3
+    # 预设要更换的“慢盘节点”
+    environment:
+      NODE_NAME: etcd3
+      NODE_ID: 3
+      SLOW_DISK: "1"
+    ports: ["23793:2379"]
+    volumes:
+      - etcd-control:/control
+      - ./etcd-entrypoint:/entrypoint:ro
+      - etcd3-data:/etcd-data
+
+  etcd-standby:
+    <<: *etcd-common
+    container_name: etcd-standby
+    environment:
+      NODE_NAME: etcd-standby
+      NODE_ID: 4
+    ports: ["23794:2379"]
+    volumes:
+      - etcd-control:/control
+      - ./etcd-entrypoint:/entrypoint:ro
+      - standby-data:/etcd-data
+
+  web:
+    build: ./app
+    container_name: etcd-swap-web
+    environment:
+      # 集群初始投票成员
+      ETCD_ENDPOINTS: "etcd1:2379,etcd2:2379,etcd3:2379"
+      STANDBY_NAME: "etcd-standby"
+      # 预设要摘除的慢盘节点
+      TARGET_NODE: "etcd3"
+      # learner 追赶的最小观察窗口（秒），保证页面能看到追赶过程；
+      # 晋升仍以实际 raft 索引追平为准，窗口只做下限。
+      CATCHUP_MIN_SECONDS: "20"
+      STATE_FILE: "/data/swap-state.json"
+      CONTROL_DIR: "/control"
+      PRELOAD_KEYS: "2000"
+    ports: ["8080:8080"]
+    depends_on: [etcd1, etcd2, etcd3, etcd-standby]
+    networks: [etcd_net]
+    volumes:
+      - etcd-control:/control
+      - web-data:/data
+
+networks:
+  etcd_net:
+
+volumes:
+  etcd-control:
+  etcd1-data:
+  etcd2-data:
+  etcd3-data:
+  standby-data:
+  web-data:
